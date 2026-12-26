@@ -27,9 +27,10 @@ therefore see each other's changes, and no one else's.
 
 ## Get started
 
-Everything lives in one folder that you choose. Put `turso-sync-gateway` and
-[`tursodb`](https://github.com/tursodatabase/turso/releases) (0.8.0 or later) in it,
-and then, in that folder:
+Everything lives in one folder that you choose. Put two programs in it:
+[`turso-sync-gateway`](https://github.com/fanboykun/turso-sync-gateway/releases/latest)
+and [`tursodb`](https://github.com/tursodatabase/turso/releases) (0.8.0 or later).
+Then, in that folder:
 
 ```sh
 ./turso-sync-gateway init     # writes gateway.yaml and admin.token
@@ -37,7 +38,7 @@ and then, in that folder:
 ```
 
 The [installation guide](docs/installation.md) has every step, and how to make it a
-service with HTTPS. Until there is a release, `make build` puts the gateway in `bin/`.
+service with HTTPS.
 
 In another terminal, create a tenant. This prints its sync URL and a token:
 

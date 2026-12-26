@@ -42,7 +42,7 @@ commands below are run **in this folder**.
 
 ## Step 2: Put the two programs in it
 
-**The gateway.** Once there is a release:
+**The gateway:**
 
 ```sh
 arch=amd64   # or arm64
@@ -53,7 +53,7 @@ sha256sum --check --ignore-missing SHA256SUMS
 mv "turso-sync-gateway-linux-$arch" turso-sync-gateway
 ```
 
-Until then, build it. In a copy of this repository, on any computer with `make` and
+Or build it yourself. In a copy of this repository, on any computer with `make` and
 the Go version named in `go.mod`, run `make release`, and copy
 `dist/turso-sync-gateway-linux-amd64` into the folder as `turso-sync-gateway`:
 
