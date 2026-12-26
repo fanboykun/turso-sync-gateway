@@ -8,8 +8,9 @@ directory, port and tokens. A front proxy maps subdomains such as
 
 - `server.public_url` is what the gateway puts in the URLs it hands out. It is
   never derived from request headers.
-- `X-Forwarded-For` is only believed when the peer is in
-  `server.trusted_proxies`. It is used for logs only, never for access.
+- The client address header (`X-Forwarded-For` unless configured) is only
+  believed when the peer is in `server.trusted_proxies`. It is used for logs and
+  rate limits, never for access.
 - An instance locks its state, so two processes cannot share it by mistake.
 
 **Rejected.** One process serving several apps by hostname: one config mistake

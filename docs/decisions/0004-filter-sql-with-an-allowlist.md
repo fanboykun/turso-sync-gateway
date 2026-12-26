@@ -19,6 +19,11 @@ statement in a pipeline request:
 The choice made was to "filter dangerous SQL"; an allowlist rather than a
 blocklist is the implementation, so new tursodb features are refused by default.
 
+**Two levels** (added 2026-12-26). `clients.sql: safe`, the default, is the list
+above. `clients.sql: sync` accepts only what a sync client sends by itself:
+inserts, updates and deletes, and additive schema changes. It suits gateways whose
+clients are end-user devices, where even `DROP TABLE` should be out of reach.
+
 **Rejected.** A process per tenant (more memory, sandboxing differs per OS);
 trusting clients.
 

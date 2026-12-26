@@ -16,6 +16,13 @@ tursodb. Upstream's own docs call it a "sample server".
 - `--sync-dir` is in v0.8.0 and later (absent in v0.7.0). `--sync-workers` and
   `--sync-encryption-*` are in v0.9.0-pre.9 but not in v0.8.4.
 
+- There is no `/v3/pipeline`, so the JavaScript SDK's `remoteWritesExperimental`
+  option does not work (404).
+- A client that is ahead of the server, for example after a restore, is told "no
+  changes" for ever. See [decision 8](decisions/0008-database-generations.md).
+- A database whose `data-wal` file is missing is served as empty.
+- If two clients insert the same primary key, the last push wins silently.
+
 ## What the gateway has to make up for
 
 | Observed behaviour | What the gateway does |
