@@ -6,8 +6,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-
-	"github.com/fanboykun/turso-sync-gateway/internal/sqlguard"
 )
 
 // ErrTransactionLeftOpen means the client began a transaction and did not end
@@ -47,12 +45,12 @@ type stmt struct {
 	WantRows  *bool          `json:"want_rows,omitzero"`
 }
 
-// Prepare checks all SQL in body and returns the body to forward: the decoded
+// Prepare checks all SQL in body with check and returns the body to forward: the decoded
 // request encoded afresh, so that tursodb reads exactly what was checked, plus
 // a final step that rolls back a transaction left open.
 //
-// It returns an error wrapping ErrMalformed or a *sqlguard.RefusedError.
-func Prepare(body []byte) ([]byte, error) {
+// It returns an error wrapping ErrMalformed, or the error of check.
+func Prepare(body []byte, check func(sql string) error) ([]byte, error) {
 	var req request
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrMalformed, err)
@@ -60,12 +58,12 @@ func Prepare(body []byte) ([]byte, error) {
 	for _, r := range req.Requests {
 		switch {
 		case r.Type == "execute" && r.Stmt != nil && r.Batch == nil:
-			if err := r.Stmt.check(); err != nil {
+			if err := r.Stmt.check(check); err != nil {
 				return nil, err
 			}
 		case r.Type == "batch" && r.Batch != nil && r.Stmt == nil:
 			for _, s := range r.Batch.Steps {
-				if err := s.Stmt.check(); err != nil {
+				if err := s.Stmt.check(check); err != nil {
 					return nil, err
 				}
 			}
@@ -77,11 +75,11 @@ func Prepare(body []byte) ([]byte, error) {
 	return json.Marshal(&req)
 }
 
-func (s *stmt) check() error {
+func (s *stmt) check(check func(string) error) error {
 	if s.SQL == nil {
 		return fmt.Errorf("%w: statement without sql", ErrMalformed)
 	}
-	return sqlguard.Check(*s.SQL)
+	return check(*s.SQL)
 }
 
 var rollbackIfOpen = func() streamRequest {
@@ -169,3 +167,96 @@ func anyNonNull(values []jsontext.Value) bool {
 	}
 	return false
 }
+
+// Statement is SQL of the gateway itself, which is not checked. Args are int64
+// or string.
+type Statement struct {
+	SQL  string
+	Args []any
+}
+
+// Script returns a request that runs the statements in order, each only if the
+// one before it worked, and rolls back a transaction that is then still open.
+func Script(statements ...Statement) ([]byte, error) {
+	b := &batch{}
+	for i, s := range statements {
+		st := step{Stmt: stmt{SQL: &s.SQL}}
+		if i > 0 {
+			st.Condition = jsontext.Value(fmt.Sprintf(`{"type":"ok","step":%d}`, i-1))
+		}
+		if len(s.Args) > 0 {
+			type value struct {
+				Type  string `json:"type"`
+				Value string `json:"value"`
+			}
+			var args []value
+			for _, a := range s.Args {
+				switch a := a.(type) {
+				case int64:
+					args = append(args, value{"integer", fmt.Sprint(a)})
+				case string:
+					args = append(args, value{"text", a})
+				default:
+					return nil, fmt.Errorf("unsupported argument type %T", a)
+				}
+			}
+			raw, err := json.Marshal(args)
+			if err != nil {
+				return nil, err
+			}
+			st.Stmt.Args = raw
+		}
+		b.Steps = append(b.Steps, st)
+	}
+	return json.Marshal(&request{Requests: []streamRequest{{Type: "batch", Batch: b}, rollbackIfOpen}})
+}
+
+// ScriptResult returns the first value of the last statement's result, as
+// text, or the error of the statement that failed.
+func ScriptResult(body []byte) (string, error) {
+	var resp struct {
+		Results []struct {
+			Error    *sqlError `json:"error"`
+			Response struct {
+				Result struct {
+					StepErrors  []*sqlError `json:"step_errors"`
+					StepResults []*struct {
+						Rows [][]struct {
+							Value any `json:"value"`
+						} `json:"rows"`
+					} `json:"step_results"`
+				} `json:"result"`
+			} `json:"response"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("decode tursodb response: %w", err)
+	}
+	if len(resp.Results) == 0 {
+		return "", errors.New("tursodb response has no results")
+	}
+	script := resp.Results[0]
+	if script.Error != nil {
+		return "", script.Error
+	}
+	for i, e := range script.Response.Result.StepErrors {
+		if e != nil {
+			return "", fmt.Errorf("statement %d: %w", i+1, e)
+		}
+	}
+	steps := script.Response.Result.StepResults
+	if len(steps) == 0 || steps[len(steps)-1] == nil {
+		return "", errors.New("tursodb did not run every statement")
+	}
+	rows := steps[len(steps)-1].Rows
+	if len(rows) == 0 || len(rows[0]) == 0 {
+		return "", nil
+	}
+	return fmt.Sprint(rows[0][0].Value), nil
+}
+
+type sqlError struct {
+	Message string `json:"message"`
+}
+
+func (e *sqlError) Error() string { return e.Message }

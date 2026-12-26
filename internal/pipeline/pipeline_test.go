@@ -10,7 +10,7 @@ import (
 
 func TestPrepareForwardsOnlyWhatItChecked(t *testing.T) {
 	// The odd-case key is ignored by tursodb and must not decide anything here.
-	out, err := Prepare([]byte(`{"baton":null,"requests":[{"type":"execute","stmt":{"sql":"SELECT ?","SQL":"VACUUM","sql_id":4,"args":[{"type":"float","value":1.50}],"want_rows":true}}],"extra":1}`))
+	out, err := Prepare([]byte(`{"baton":null,"requests":[{"type":"execute","stmt":{"sql":"SELECT ?","SQL":"VACUUM","sql_id":4,"args":[{"type":"float","value":1.50}],"want_rows":true}}],"extra":1}`), sqlguard.Check)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestPrepareRefuses(t *testing.T) {
 		"trailing bytes": {`{"requests":[]}{"requests":[]}`, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := Prepare([]byte(tc.body))
+			_, err := Prepare([]byte(tc.body), sqlguard.Check)
 			var refused *sqlguard.RefusedError
 			if got := errors.As(err, &refused); err == nil || got != tc.refused {
 				t.Fatalf("err = %v, want refused by filter = %v", err, tc.refused)
@@ -84,5 +84,29 @@ func TestFinish(t *testing.T) {
 		if _, err := Finish(bad); err == nil {
 			t.Fatalf("Finish(%s) succeeded", bad)
 		}
+	}
+}
+
+func TestScript(t *testing.T) {
+	out, err := Script(Statement{SQL: "BEGIN"}, Statement{SQL: "INSERT INTO t VALUES (?, ?)", Args: []any{int64(7), "x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"condition":{"type":"ok","step":0}`, `[{"type":"integer","value":"7"},{"type":"text","value":"x"}]`, `"ROLLBACK"`} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("no %s in %s", want, out)
+		}
+	}
+	result := func(steps, errs string) (string, error) {
+		return ScriptResult([]byte(`{"results":[{"type":"ok","response":{"type":"batch","result":{"step_results":` + steps + `,"step_errors":` + errs + `}}},` + guardIdle + `]}`))
+	}
+	if got, err := result(`[{"rows":[]},{"rows":[[{"type":"integer","value":"42"}]]}]`, `[null,null]`); got != "42" || err != nil {
+		t.Errorf("%q, %v", got, err)
+	}
+	if _, err := result(`[{"rows":[]},null]`, `[null,{"message":"boom"}]`); err == nil || !strings.Contains(err.Error(), "statement 2: boom") {
+		t.Error(err)
+	}
+	if _, err := result(`[{"rows":[]},null]`, `[null,null]`); err == nil {
+		t.Error("a statement that did not run was not noticed")
 	}
 }
