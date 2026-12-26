@@ -12,7 +12,7 @@ import (
 
 func open(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(t.Context(), t.TempDir())
+	s, err := Open(t.Context(), t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +22,7 @@ func open(t *testing.T) *Store {
 
 func newTenant(t *testing.T, s *Store, name string) (Tenant, Client, string) {
 	t.Helper()
-	tenant, owner, token, err := s.CreateTenant(t.Context(), name, "local", 10)
+	tenant, owner, token, err := s.CreateTenant(t.Context(), NewTenant{ID: NewTenantID(), Name: name, Upstream: "local", MaxOnUpstream: 10, OwnerName: "owner"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,17 +32,21 @@ func newTenant(t *testing.T, s *Store, name string) (Tenant, Client, string) {
 func TestTenantLimits(t *testing.T) {
 	s, ctx := open(t), t.Context()
 	newTenant(t, s, "a")
-	if _, _, _, err := s.CreateTenant(ctx, "a", "local", 10); !errors.Is(err, ErrTenantExists) {
+	create := func(name, upstream string, max int) error {
+		_, _, _, err := s.CreateTenant(ctx, NewTenant{ID: NewTenantID(), Name: name, Upstream: upstream, MaxOnUpstream: max, OwnerName: "owner"})
+		return err
+	}
+	if err := create("a", "local", 10); !errors.Is(err, ErrTenantExists) {
 		t.Errorf("duplicate name: %v", err)
 	}
-	if _, _, _, err := s.CreateTenant(ctx, "b", "local", 1); !errors.Is(err, ErrUpstreamFull) {
+	if err := create("b", "local", 1); !errors.Is(err, ErrCapacity) {
 		t.Errorf("full upstream: %v", err)
 	}
-	if _, _, _, err := s.CreateTenant(ctx, "b", "other", 1); err != nil {
+	if err := create("b", "other", 1); err != nil {
 		t.Errorf("another upstream has room: %v", err)
 	}
 	var input *InputError
-	if _, _, _, err := s.CreateTenant(ctx, "../b", "local", 10); !errors.As(err, &input) {
+	if err := create("../b", "local", 10); !errors.As(err, &input) {
 		t.Errorf("bad name: %v", err)
 	}
 }
@@ -78,7 +82,7 @@ func TestRevocationIsImmediate(t *testing.T) {
 func TestInviteCannotBeOverused(t *testing.T) {
 	s, ctx := open(t), t.Context()
 	tenant, _, _ := newTenant(t, s, "a")
-	_, code, err := s.CreateInvite(ctx, tenant.ID, RoleMember, 3, time.Hour)
+	_, code, err := s.CreateInvite(ctx, tenant.ID, NewInvite{MaxUses: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +114,7 @@ func TestUnusableInvites(t *testing.T) {
 	tenant, _, _ := newTenant(t, s, "a")
 	start := time.Now()
 	invite := func() (Invite, string) {
-		i, code, err := s.CreateInvite(ctx, tenant.ID, RoleReader, 1, time.Hour)
+		i, code, err := s.CreateInvite(ctx, tenant.ID, NewInvite{Role: RoleReader, Lifetime: time.Hour})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -158,12 +162,12 @@ func TestUnusableInvites(t *testing.T) {
 
 func TestSecretsAreNotStored(t *testing.T) {
 	dir := t.TempDir()
-	s, err := Open(t.Context(), dir)
+	s, err := Open(t.Context(), dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tenant, _, token := newTenant(t, s, "a")
-	_, code, err := s.CreateInvite(t.Context(), tenant.ID, RoleMember, 1, time.Hour)
+	_, code, err := s.CreateInvite(t.Context(), tenant.ID, NewInvite{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,4 +199,96 @@ func TestInstanceLock(t *testing.T) {
 		t.Fatalf("not released: %v", err)
 	}
 	release()
+}
+
+func TestShortCodes(t *testing.T) {
+	s, ctx := open(t), t.Context()
+	a, _, _ := newTenant(t, s, "a")
+	b, _, _ := newTenant(t, s, "b")
+	_, first, err := s.CreateInvite(ctx, a.ID, NewInvite{Short: true})
+	if err != nil || len(first) != 6 {
+		t.Fatal(first, err)
+	}
+	_, others, err := s.CreateInvite(ctx, b.ID, NewInvite{Short: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, second, err := s.CreateInvite(ctx, a.ID, NewInvite{Short: true, Role: RoleOwner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.Join(ctx, first, "x"); !errors.Is(err, ErrInvalidInvite) {
+		t.Errorf("a replaced code still works: %v", err)
+	}
+	if c, _, _, err := s.Join(ctx, second, "x"); err != nil || c.Role != RoleOwner {
+		t.Errorf("new code: %+v, %v", c, err)
+	}
+	if _, got, _, err := s.Join(ctx, others, "x"); err != nil || got.ID != b.ID {
+		t.Errorf("another tenant's code was affected: %v", err)
+	}
+	var input *InputError
+	for _, n := range []NewInvite{{Short: true, MaxUses: 2}, {Short: true, Lifetime: time.Hour}} {
+		if _, _, err := s.CreateInvite(ctx, a.ID, n); !errors.As(err, &input) {
+			t.Errorf("%+v: %v", n, err)
+		}
+	}
+}
+
+func TestLabels(t *testing.T) {
+	s, ctx := open(t), t.Context()
+	s.labels = []string{"A", "B", "C", "D"}
+	tenant, owner, _, err := s.CreateTenant(ctx, NewTenant{ID: NewTenantID(), Name: "a", Upstream: "u", MaxOnUpstream: 9,
+		OwnerName: "o", OwnerLabel: "C", UsedLabels: []string{"A", "C"}})
+	if err != nil || owner.Label != "C" {
+		t.Fatal(owner, err)
+	}
+	add := func() (Client, error) {
+		c, _, err := s.AddClient(ctx, tenant.ID, "x", RoleMember)
+		return c, err
+	}
+	b, err := add()
+	if err != nil || b.Label != "B" {
+		t.Fatal(b, err)
+	}
+	// Never sent anything: the label is free again. Otherwise it is not.
+	if err := s.RevokeClient(ctx, tenant.ID, b.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if b, err = add(); err != nil || b.Label != "B" {
+		t.Fatal(b, err)
+	}
+	if err := s.MarkPushed(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeClient(ctx, tenant.ID, b.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := add(); err != nil || d.Label != "D" {
+		t.Fatal(d, err)
+	}
+	if _, err := add(); !errors.Is(err, ErrNoLabels) {
+		t.Fatal(err)
+	}
+	var input *InputError
+	if _, _, _, err := s.CreateTenant(ctx, NewTenant{ID: NewTenantID(), Name: "b", MaxOnUpstream: 9, OwnerName: "o", UsedLabels: []string{"Z"}}); !errors.As(err, &input) {
+		t.Fatal(err)
+	}
+}
+
+func TestGenerations(t *testing.T) {
+	s, ctx := open(t), t.Context()
+	tenant, _, _ := newTenant(t, s, "a")
+	if err := s.SetMigrated(ctx, tenant, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.NextGeneration(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.NextGeneration(ctx, tenant); !errors.Is(err, ErrNotFound) {
+		t.Errorf("advanced twice from the same generation: %v", err)
+	}
+	got, err := s.Tenant(ctx, "a")
+	if err != nil || got.Generation != 2 || got.MigratedTo != 0 || got.Database() == tenant.Database() {
+		t.Fatalf("%+v, %v", got, err)
+	}
 }

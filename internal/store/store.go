@@ -13,10 +13,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -29,8 +31,9 @@ var (
 	ErrNotFound      = errors.New("not found")
 	ErrInvalidInvite = errors.New("invite code is invalid, expired or used up")
 	ErrTenantExists  = errors.New("a tenant with this name already exists")
-	ErrUpstreamFull  = errors.New("upstream has reached max_databases")
-	ErrLastOwner     = errors.New("cannot revoke the tenant's last owner")
+	ErrCapacity      = errors.New("no room for another tenant")
+	ErrLastOwner     = errors.New("cannot remove the tenant's last owner")
+	ErrNoLabels      = errors.New("the tenant has used all client labels")
 )
 
 // InputError reports a value the caller must correct.
@@ -58,21 +61,32 @@ func (r Role) validate() error {
 	return inputError("role must be owner, member or reader")
 }
 
-// Tenant owns one database. Its ID is also the database name in tursodb, so a
-// reused tenant name can never reach an older tenant's data.
+// Tenant owns one database, which is named after its ID, so a reused tenant
+// name can never reach an older tenant's data.
 type Tenant struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Upstream  string    `json:"upstream"`
-	Disabled  bool      `json:"disabled"`
-	CreatedAt time.Time `json:"created_at"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Upstream string `json:"upstream"`
+	Disabled bool   `json:"disabled"`
+	// Generation counts how often the database was replaced by a backup. A
+	// client that is ahead of a restored database would be told "no changes"
+	// for ever, so clients of an older generation are refused instead.
+	Generation int64 `json:"generation"`
+	// MigratedTo is the version of the newest migration known to be applied.
+	MigratedTo int64     `json:"-"`
+	CreatedAt  time.Time `json:"created_at"`
 }
+
+// Database is the name of the tenant's current database in tursodb.
+func (t Tenant) Database() string { return fmt.Sprintf("%s_%d", t.ID, t.Generation) }
 
 type Client struct {
 	ID         string     `json:"id"`
 	TenantID   string     `json:"tenant_id"`
 	Name       string     `json:"name"`
 	Role       Role       `json:"role"`
+	Label      string     `json:"label,omitzero"` // only if labels are configured
+	Pushed     bool       `json:"-"`              // has sent data, so its label is used for good
 	CreatedAt  time.Time  `json:"created_at"`
 	LastSeenAt *time.Time `json:"last_seen_at"`
 	RevokedAt  *time.Time `json:"revoked_at"`
@@ -94,25 +108,36 @@ CREATE TABLE tenants (
 	id         TEXT PRIMARY KEY,
 	name       TEXT NOT NULL UNIQUE,
 	upstream   TEXT NOT NULL,
-	disabled   INTEGER NOT NULL DEFAULT 0,
-	created_at INTEGER NOT NULL
+	disabled    INTEGER NOT NULL DEFAULT 0,
+	generation  INTEGER NOT NULL DEFAULT 1,
+	migrated_to INTEGER NOT NULL DEFAULT 0,
+	created_at  INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE clients (
 	id           TEXT PRIMARY KEY,
 	tenant_id    TEXT NOT NULL REFERENCES tenants(id),
 	name         TEXT NOT NULL,
 	role         TEXT NOT NULL,
+	label        TEXT,
+	pushed       INTEGER NOT NULL DEFAULT 0,
 	token_hash   BLOB NOT NULL UNIQUE,
 	created_at   INTEGER NOT NULL,
 	last_seen_at INTEGER,
 	revoked_at   INTEGER
 ) STRICT;
 CREATE INDEX clients_tenant ON clients(tenant_id);
+-- Labels a tenant has used, by clients or before it came here. See Store.labels.
+CREATE TABLE labels (
+	tenant_id TEXT NOT NULL REFERENCES tenants(id),
+	label     TEXT NOT NULL,
+	PRIMARY KEY (tenant_id, label)
+) STRICT;
 CREATE TABLE invites (
 	id         TEXT PRIMARY KEY,
 	tenant_id  TEXT NOT NULL REFERENCES tenants(id),
 	role       TEXT NOT NULL,
-	code_hash  BLOB NOT NULL UNIQUE,
+	short      INTEGER NOT NULL,
+	code_hash  BLOB UNIQUE, -- NULL once a short code is spent, so it can be drawn again
 	max_uses   INTEGER NOT NULL,
 	uses       INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
@@ -128,10 +153,13 @@ const schemaVersion = 1
 type Store struct {
 	db  *sql.DB
 	now func() time.Time
+	// labels are given to clients in this order, each at most once per tenant,
+	// for apps that print or number things per device. Empty turns them off.
+	labels []string
 }
 
 // Open opens the state file in dir, creating both if needed.
-func Open(ctx context.Context, dir string) (*Store, error) {
+func Open(ctx context.Context, dir string, labels []string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -139,7 +167,7 @@ func Open(ctx context.Context, dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, now: time.Now}
+	s := &Store{db: db, now: time.Now, labels: labels}
 	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("open state in %s: %w", dir, err)
@@ -210,46 +238,112 @@ func LockInstance(ctx context.Context, dir string) (release func(), err error) {
 
 var tenantName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
+// NewTenant describes a tenant to create.
+type NewTenant struct {
+	ID            string // from NewTenantID
+	Name          string
+	Upstream      string
+	MaxOnUpstream int
+	MigratedTo    int64
+
+	OwnerName string
+	// OwnerLabel is the label the owner already uses, if any, and UsedLabels
+	// those that no other client may get.
+	OwnerLabel string
+	UsedLabels []string
+}
+
+// NewTenantID returns an ID for a tenant that does not exist yet. It is also a
+// valid tenant name.
+func NewTenantID() string { return newID("t") }
+
 // CreateTenant creates a tenant and its first owner, and returns the owner's token.
-func (s *Store) CreateTenant(ctx context.Context, name, upstream string, maxOnUpstream int) (Tenant, Client, string, error) {
-	if !tenantName.MatchString(name) {
-		return Tenant{}, Client{}, "", inputError("tenant name must match %s", tenantName)
+func (s *Store) CreateTenant(ctx context.Context, n NewTenant) (Tenant, Client, string, error) {
+	fail := func(err error) (Tenant, Client, string, error) { return Tenant{}, Client{}, "", err }
+	if !tenantName.MatchString(n.Name) {
+		return fail(inputError("tenant name must match %s", tenantName))
 	}
-	t := Tenant{ID: newID("t"), Name: name, Upstream: upstream, CreatedAt: s.timestamp()}
+	for _, l := range append(slices.Clone(n.UsedLabels), n.OwnerLabel) {
+		if l != "" && !slices.Contains(s.labels, l) {
+			return fail(inputError("%q is not a configured client label", l))
+		}
+	}
+	t := Tenant{ID: n.ID, Name: n.Name, Upstream: n.Upstream, Generation: 1, MigratedTo: n.MigratedTo, CreatedAt: s.timestamp()}
 	var owner Client
 	var token string
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		var sameName, onUpstream int
-		err := tx.QueryRowContext(ctx,
-			"SELECT count(*) FILTER (WHERE name = ?), count(*) FILTER (WHERE upstream = ?) FROM tenants",
-			name, upstream).Scan(&sameName, &onUpstream)
-		switch {
-		case err != nil:
-			return err
-		case sameName > 0:
-			return ErrTenantExists
-		case onUpstream >= maxOnUpstream:
-			return ErrUpstreamFull
-		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO tenants (id, name, upstream, created_at) VALUES (?, ?, ?, ?)",
-			t.ID, t.Name, t.Upstream, t.CreatedAt.Unix()); err != nil {
+		if err := s.checkRoom(ctx, tx, n); err != nil {
 			return err
 		}
-		owner, token, err = s.insertClient(ctx, tx, t.ID, "owner", RoleOwner)
+		if _, err := tx.ExecContext(ctx, "INSERT INTO tenants (id, name, upstream, migrated_to, created_at) VALUES (?, ?, ?, ?, ?)",
+			t.ID, t.Name, t.Upstream, t.MigratedTo, t.CreatedAt.Unix()); err != nil {
+			return err
+		}
+		for _, l := range n.UsedLabels {
+			if err := useLabel(ctx, tx, t.ID, l); err != nil {
+				return err
+			}
+		}
+		var err error
+		owner, token, err = s.insertClient(ctx, tx, t.ID, n.OwnerName, RoleOwner, n.OwnerLabel)
 		return err
 	})
 	if err != nil {
-		return Tenant{}, Client{}, "", err
+		return fail(err)
 	}
 	return t, owner, token, nil
 }
 
-const tenantColumns = "t.id, t.name, t.upstream, t.disabled, t.created_at"
+// CheckRoom tells whether CreateTenant would refuse n, before its database is made.
+func (s *Store) CheckRoom(ctx context.Context, n NewTenant) error {
+	return s.checkRoom(ctx, s.db, n)
+}
+
+func (s *Store) checkRoom(ctx context.Context, q querier, n NewTenant) error {
+	var sameName, onUpstream int
+	err := q.QueryRowContext(ctx,
+		"SELECT count(*) FILTER (WHERE name = ?), count(*) FILTER (WHERE upstream = ?) FROM tenants",
+		n.Name, n.Upstream).Scan(&sameName, &onUpstream)
+	switch {
+	case err != nil:
+		return err
+	case sameName > 0:
+		return ErrTenantExists
+	case onUpstream >= n.MaxOnUpstream:
+		return ErrCapacity
+	}
+	return nil
+}
+
+type querier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func useLabel(ctx context.Context, tx *sql.Tx, tenantID, label string) error {
+	_, err := tx.ExecContext(ctx, "INSERT INTO labels (tenant_id, label) VALUES (?, ?) ON CONFLICT DO NOTHING", tenantID, label)
+	return err
+}
+
+func (s *Store) freeLabel(ctx context.Context, tx *sql.Tx, tenantID string) (string, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT label FROM labels WHERE tenant_id = ?", tenantID)
+	used, err := collect(rows, err, func(r scanner) (l string, err error) { return l, r.Scan(&l) })
+	if err != nil {
+		return "", err
+	}
+	for _, l := range s.labels {
+		if !slices.Contains(used, l) {
+			return l, nil
+		}
+	}
+	return "", ErrNoLabels
+}
+
+const tenantColumns = "t.id, t.name, t.upstream, t.disabled, t.generation, t.migrated_to, t.created_at"
 
 func scanTenant(row scanner, more ...any) (Tenant, error) {
 	var t Tenant
 	var created int64
-	err := row.Scan(append([]any{&t.ID, &t.Name, &t.Upstream, &t.Disabled, &created}, more...)...)
+	err := row.Scan(append([]any{&t.ID, &t.Name, &t.Upstream, &t.Disabled, &t.Generation, &t.MigratedTo, &created}, more...)...)
 	t.CreatedAt = time.Unix(created, 0).UTC()
 	return t, notFound(err)
 }
@@ -267,43 +361,66 @@ func (s *Store) SetTenantDisabled(ctx context.Context, name string, disabled boo
 	return s.mustAffect(ctx, "UPDATE tenants SET disabled = ? WHERE name = ?", disabled, name)
 }
 
+// SetMigrated records that a tenant's current database has every migration up
+// to version.
+func (s *Store) SetMigrated(ctx context.Context, t Tenant, version int64) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE tenants SET migrated_to = ? WHERE id = ? AND generation = ?", version, t.ID, t.Generation)
+	return err
+}
+
+// NextGeneration points a tenant at the database that replaces its current one.
+func (s *Store) NextGeneration(ctx context.Context, t Tenant) error {
+	return s.mustAffect(ctx, "UPDATE tenants SET generation = generation + 1, migrated_to = 0 WHERE id = ? AND generation = ?", t.ID, t.Generation)
+}
+
 // AddClient creates a client directly, without an invite.
 func (s *Store) AddClient(ctx context.Context, tenantID, name string, role Role) (c Client, token string, err error) {
 	if err := role.validate(); err != nil {
 		return Client{}, "", err
 	}
 	err = s.tx(ctx, func(tx *sql.Tx) error {
-		c, token, err = s.insertClient(ctx, tx, tenantID, name, role)
+		c, token, err = s.insertClient(ctx, tx, tenantID, name, role, "")
 		return err
 	})
 	return c, token, err
 }
 
-func (s *Store) insertClient(ctx context.Context, tx *sql.Tx, tenantID, name string, role Role) (Client, string, error) {
+func (s *Store) insertClient(ctx context.Context, tx *sql.Tx, tenantID, name string, role Role, label string) (Client, string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || utf8.RuneCountInString(name) > 100 || strings.ContainsFunc(name, unicode.IsControl) || !utf8.ValidString(name) {
 		return Client{}, "", inputError("client name must be 1 to 100 printable characters")
 	}
+	if len(s.labels) > 0 {
+		if label == "" {
+			var err error
+			if label, err = s.freeLabel(ctx, tx, tenantID); err != nil {
+				return Client{}, "", err
+			}
+		}
+		if err := useLabel(ctx, tx, tenantID, label); err != nil {
+			return Client{}, "", err
+		}
+	}
 	token := newSecret("tsg_", 32)
-	c := Client{ID: newID("c"), TenantID: tenantID, Name: name, Role: role, CreatedAt: s.timestamp()}
+	c := Client{ID: newID("c"), TenantID: tenantID, Name: name, Role: role, Label: label, CreatedAt: s.timestamp()}
 	_, err := tx.ExecContext(ctx,
-		"INSERT INTO clients (id, tenant_id, name, role, token_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-		c.ID, c.TenantID, c.Name, c.Role, hash(token), c.CreatedAt.Unix())
+		"INSERT INTO clients (id, tenant_id, name, role, label, token_hash, created_at) VALUES (?, ?, ?, ?, nullif(?, ''), ?, ?)",
+		c.ID, c.TenantID, c.Name, c.Role, c.Label, hash(token), c.CreatedAt.Unix())
 	return c, token, err
 }
 
-const clientColumns = "c.id, c.tenant_id, c.name, c.role, c.created_at, c.last_seen_at, c.revoked_at"
+const clientColumns = "c.id, c.tenant_id, c.name, c.role, coalesce(c.label, ''), c.pushed, c.created_at, c.last_seen_at, c.revoked_at"
 
 func clientFields(c *Client) (dest []any, finish func()) {
 	var created int64
 	var seen, revoked sql.NullInt64
-	return []any{&c.ID, &c.TenantID, &c.Name, &c.Role, &created, &seen, &revoked}, func() {
+	return []any{&c.ID, &c.TenantID, &c.Name, &c.Role, &c.Label, &c.Pushed, &created, &seen, &revoked}, func() {
 		c.CreatedAt, c.LastSeenAt, c.RevokedAt = time.Unix(created, 0).UTC(), optionalTime(seen), optionalTime(revoked)
 	}
 }
 
 // lastSeenInterval limits how often a busy client causes a write.
-const lastSeenInterval = 5 * time.Minute
+const lastSeenInterval = time.Minute
 
 // Authenticate finds the active client that owns token. It returns ErrNotFound
 // for an unknown or revoked token.
@@ -324,6 +441,13 @@ func (s *Store) Authenticate(ctx context.Context, token string) (Client, Tenant,
 	return c, t, nil
 }
 
+// MarkPushed records that a client sends data. Call it before its first push.
+func (s *Store) MarkPushed(ctx context.Context, clientID string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE clients SET pushed = 1 WHERE id = ?", clientID)
+	return err
+}
+
+// Clients lists a tenant's clients, including revoked ones.
 func (s *Store) Clients(ctx context.Context, tenantID string) ([]Client, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+clientColumns+" FROM clients c WHERE tenant_id = ? ORDER BY created_at, id", tenantID)
 	return collect(rows, err, func(r scanner) (Client, error) {
@@ -336,19 +460,28 @@ func (s *Store) Clients(ctx context.Context, tenantID string) ([]Client, error) 
 }
 
 // RevokeClient ends a client's access. Unless force is set, it refuses to
-// revoke the last owner, which would lock the tenant out.
+// revoke the last owner, which would lock the tenant out. The label of a client
+// that never sent anything becomes free again.
 func (s *Store) RevokeClient(ctx context.Context, tenantID, clientID string, force bool) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		var role Role
+		var label string
+		var pushed bool
 		var otherOwners int
-		err := tx.QueryRowContext(ctx, `SELECT role, (SELECT count(*) FROM clients
+		err := tx.QueryRowContext(ctx, `SELECT role, coalesce(label, ''), pushed, (SELECT count(*) FROM clients
 			WHERE tenant_id = c.tenant_id AND role = 'owner' AND revoked_at IS NULL AND id <> c.id)
-			FROM clients c WHERE id = ? AND tenant_id = ? AND revoked_at IS NULL`, clientID, tenantID).Scan(&role, &otherOwners)
+			FROM clients c WHERE id = ? AND tenant_id = ? AND revoked_at IS NULL`, clientID, tenantID).Scan(&role, &label, &pushed, &otherOwners)
 		if err != nil {
 			return notFound(err)
 		}
 		if role == RoleOwner && otherOwners == 0 && !force {
 			return ErrLastOwner
+		}
+		// An owner's label can be in use from before the tenant was created.
+		if !pushed && role != RoleOwner {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM labels WHERE tenant_id = ? AND label = ?", tenantID, label); err != nil {
+				return err
+			}
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE clients SET revoked_at = ? WHERE id = ?", s.timestamp().Unix(), clientID)
 		return err
@@ -358,29 +491,92 @@ func (s *Store) RevokeClient(ctx context.Context, tenantID, clientID string, for
 const (
 	MaxInviteUses     = 1000
 	MaxInviteLifetime = 30 * 24 * time.Hour
+	// Short codes can be guessed, so they work briefly and once, and the
+	// gateway limits attempts.
+	MaxShortLifetime = 10 * time.Minute
 )
 
-// CreateInvite returns the invite and its code.
-func (s *Store) CreateInvite(ctx context.Context, tenantID string, role Role, maxUses int, lifetime time.Duration) (Invite, string, error) {
-	if err := role.validate(); err != nil {
+// longCodePrefix tells long codes from short ones, which are 6 digits.
+const longCodePrefix = "tsi_"
+
+// IsLongCode tells whether code is of the kind that cannot be guessed.
+func IsLongCode(code string) bool { return strings.HasPrefix(code, longCodePrefix) }
+
+// NewInvite describes an invite. Zero values mean a member, one use, and 24
+// hours or, for a short code, 10 minutes.
+type NewInvite struct {
+	Role     Role
+	MaxUses  int
+	Lifetime time.Duration
+	Short    bool // 6 digits, to be typed by hand
+}
+
+// CreateInvite returns the invite and its code. A new short code ends the
+// tenant's previous one.
+func (s *Store) CreateInvite(ctx context.Context, tenantID string, n NewInvite) (Invite, string, error) {
+	maxLifetime, maxUses := MaxInviteLifetime, MaxInviteUses
+	if n.Short {
+		maxLifetime, maxUses = MaxShortLifetime, 1
+	}
+	if n.Role == "" {
+		n.Role = RoleMember
+	}
+	if n.MaxUses == 0 {
+		n.MaxUses = 1
+	}
+	if n.Lifetime == 0 {
+		n.Lifetime = min(24*time.Hour, maxLifetime)
+	}
+	if err := n.Role.validate(); err != nil {
 		return Invite{}, "", err
 	}
-	if maxUses < 1 || maxUses > MaxInviteUses {
-		return Invite{}, "", inputError("max uses must be between 1 and %d", MaxInviteUses)
+	if n.MaxUses < 1 || n.MaxUses > maxUses {
+		return Invite{}, "", inputError("max uses must be between 1 and %d", maxUses)
 	}
-	if lifetime < time.Minute || lifetime > MaxInviteLifetime {
-		return Invite{}, "", inputError("invite lifetime must be between 1m and %s", MaxInviteLifetime)
+	if n.Lifetime < time.Minute || n.Lifetime > maxLifetime {
+		return Invite{}, "", inputError("invite lifetime must be between 1m and %s", maxLifetime)
 	}
-	code := newSecret("tsi_", 16)
+
 	now := s.timestamp()
-	inv := Invite{ID: newID("i"), TenantID: tenantID, Role: role, MaxUses: maxUses, CreatedAt: now, ExpiresAt: now.Add(lifetime)}
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO invites (id, tenant_id, role, code_hash, max_uses, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-		inv.ID, inv.TenantID, inv.Role, hash(code), inv.MaxUses, inv.CreatedAt.Unix(), inv.ExpiresAt.Unix())
+	inv := Invite{ID: newID("i"), TenantID: tenantID, Role: n.Role, MaxUses: n.MaxUses, CreatedAt: now, ExpiresAt: now.Add(n.Lifetime)}
+	var code string
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		if n.Short {
+			if _, err := tx.ExecContext(ctx, `UPDATE invites SET revoked_at = ?
+				WHERE tenant_id = ? AND short AND revoked_at IS NULL AND uses < max_uses AND expires_at > ?`, now.Unix(), tenantID, now.Unix()); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE invites SET code_hash = NULL
+				WHERE short AND code_hash IS NOT NULL AND (revoked_at IS NOT NULL OR uses >= max_uses OR expires_at <= ?)`, now.Unix()); err != nil {
+				return err
+			}
+		}
+		for range 20 {
+			code = newSecret(longCodePrefix, 16)
+			if n.Short {
+				code = newShortCode()
+			}
+			res, err := tx.ExecContext(ctx, `INSERT INTO invites (id, tenant_id, role, short, code_hash, max_uses, created_at, expires_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (code_hash) DO NOTHING`,
+				inv.ID, inv.TenantID, inv.Role, n.Short, hash(code), inv.MaxUses, inv.CreatedAt.Unix(), inv.ExpiresAt.Unix())
+			if err != nil {
+				return err
+			}
+			if added, err := res.RowsAffected(); err != nil || added == 1 {
+				return err
+			}
+		}
+		return errors.New("no free short code")
+	})
 	if err != nil {
 		return Invite{}, "", err
 	}
 	return inv, code, nil
+}
+
+func newShortCode() string {
+	n, _ := rand.Int(rand.Reader, big.NewInt(1_000_000)) // never fails; see crypto/rand
+	return fmt.Sprintf("%06d", n)
 }
 
 func (s *Store) Invites(ctx context.Context, tenantID string) ([]Invite, error) {
@@ -420,13 +616,25 @@ func (s *Store) Join(ctx context.Context, code, clientName string) (c Client, t 
 		if _, err := tx.ExecContext(ctx, "UPDATE invites SET uses = uses + 1 WHERE id = ?", inviteID); err != nil {
 			return err
 		}
-		c, token, err = s.insertClient(ctx, tx, t.ID, clientName, role)
+		c, token, err = s.insertClient(ctx, tx, t.ID, clientName, role, "")
 		return err
 	})
 	if err != nil {
 		return Client{}, Tenant{}, "", err
 	}
 	return c, t, token, nil
+}
+
+// Backup writes a consistent copy of the state to path, replacing it.
+func (s *Store) Backup(ctx context.Context, path string) error {
+	tmp := path + ".part"
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", tmp); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 type scanner interface{ Scan(...any) error }
