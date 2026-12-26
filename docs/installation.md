@@ -317,8 +317,8 @@ Then run the gateway's commands with `sudo -u app1-gateway` in front.
 
 ## macOS and Windows
 
-Steps 1 to 4 are the same, with the files for your system. Only Linux is tested as a
-service.
+Steps 1 to 4 are the same, with the files for your system. The tests run on Linux and
+Windows. The macOS build is not tested, and only Linux is tested as a service.
 
 **macOS.** `service-file` prints a launchd file there (not tested):
 

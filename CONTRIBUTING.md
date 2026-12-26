@@ -28,8 +28,15 @@ Read [CONTEXT.md](CONTEXT.md) for the goals and vocabulary, then the
 - Record a choice that is hard to reverse in `docs/decisions/`, in the style of
   the ones there.
 
-CI does not run for changes to docs and examples only. To skip it for another commit
-that cannot break the build, put `[skip ci]` in the commit message.
+CI does not run for changes to docs and examples only. To skip **all workflows** for
+any other push or pull request, put `[skip ci]` in the message of its last commit:
+
+```sh
+git commit -m "chore: rename a variable in a comment [skip ci]"
+```
+
+GitHub does this itself, so it also works for workflows added later. Use it only if
+the change cannot break the build, and never on a commit you tag as a release.
 
 By contributing, you agree that your work is published under the
 [MIT License](LICENSE).
