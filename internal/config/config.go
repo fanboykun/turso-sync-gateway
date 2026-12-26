@@ -24,6 +24,10 @@ const minAdminTokenLength = 32
 type Config struct {
 	Server          Server     `yaml:"server"`
 	Admin           Admin      `yaml:"admin"`
+	Signup          Signup     `yaml:"signup"`
+	Clients         Clients    `yaml:"clients"`
+	MigrationsDir   string     `yaml:"migrations_dir"`
+	Backup          Backup     `yaml:"backup"`
 	StateDir        string     `yaml:"state_dir"`
 	Limits          Limits     `yaml:"limits"`
 	Log             Log        `yaml:"log"`
@@ -36,6 +40,7 @@ type Server struct {
 	PublicURL      string         `yaml:"public_url"`
 	TLS            TLS            `yaml:"tls"`
 	TrustedProxies []netip.Prefix `yaml:"trusted_proxies"`
+	ClientIPHeader string         `yaml:"client_ip_header"`
 	CORSOrigins    []string       `yaml:"cors_origins"`
 }
 
@@ -47,6 +52,47 @@ type TLS struct {
 type Admin struct {
 	TokenEnv  string `yaml:"token_env"`
 	TokenFile string `yaml:"token_file"`
+}
+
+// Signup lets anyone create a tenant, for apps without a backend of their own.
+type Signup struct {
+	Enabled bool `yaml:"enabled"`
+	PerHour int  `yaml:"per_hour"` // per client address
+}
+
+type Clients struct {
+	// Labels are given to a tenant's clients, each at most once.
+	Labels []string `yaml:"labels"`
+	SQL    SQLMode  `yaml:"sql"`
+}
+
+// SQLMode is what clients may send.
+type SQLMode string
+
+const (
+	SQLSafe SQLMode = "safe" // anything that stays within the tenant's database
+	SQLSync SQLMode = "sync" // only what a sync client sends by itself
+)
+
+type Backup struct {
+	Dir      string    `yaml:"dir"` // empty turns backups off
+	At       TimeOfDay `yaml:"at"`
+	Timezone string    `yaml:"timezone"`
+	KeepDays int       `yaml:"keep_days"`
+
+	Location *time.Location `yaml:"-"` // from Timezone
+}
+
+// TimeOfDay is written as "03:00".
+type TimeOfDay struct{ Hour, Minute int }
+
+func (t *TimeOfDay) UnmarshalText(text []byte) error {
+	parsed, err := time.Parse("15:04", string(text))
+	if err != nil {
+		return fmt.Errorf("%q is not a time such as 03:00", text)
+	}
+	t.Hour, t.Minute = parsed.Hour(), parsed.Minute()
+	return nil
 }
 
 type Limits struct {
@@ -63,15 +109,17 @@ type Log struct {
 // Upstream is one tursodb sync server. Exactly one of URL and Managed is set
 // after loading.
 type Upstream struct {
-	Name         string   `yaml:"name"`
-	MaxDatabases int      `yaml:"max_databases"`
-	URL          string   `yaml:"url"`
-	Managed      *Managed `yaml:"managed"`
+	Name         string `yaml:"name"`
+	MaxDatabases int    `yaml:"max_databases"`
+	URL          string `yaml:"url"`
+	// DataDir is the --sync-dir of an external server on this machine. It is
+	// needed only for backups. After loading it is also set for a managed one.
+	DataDir string   `yaml:"data_dir"`
+	Managed *Managed `yaml:"managed"`
 }
 
 type Managed struct {
 	Binary  string `yaml:"binary"`
-	DataDir string `yaml:"data_dir"`
 	Workers int    `yaml:"workers"`
 }
 
@@ -95,7 +143,10 @@ func Load(path string) (*Config, error) {
 
 func parse(raw []byte, dir string) (*Config, error) {
 	c := Config{
-		Server:   Server{Listen: "127.0.0.1:8080"},
+		Server:   Server{Listen: "127.0.0.1:8080", ClientIPHeader: "X-Forwarded-For"},
+		Signup:   Signup{PerHour: 5},
+		Clients:  Clients{SQL: SQLSafe},
+		Backup:   Backup{At: TimeOfDay{Hour: 3}, Timezone: "UTC", KeepDays: 14},
 		StateDir: "data",
 		Limits: Limits{
 			MaxRequestBytes:      64 << 20,
@@ -119,6 +170,8 @@ func parse(raw []byte, dir string) (*Config, error) {
 	resolve(&c.Server.TLS.CertFile)
 	resolve(&c.Server.TLS.KeyFile)
 	resolve(&c.Admin.TokenFile)
+	resolve(&c.MigrationsDir)
+	resolve(&c.Backup.Dir)
 
 	if len(c.Upstreams) == 0 {
 		c.Upstreams = []Upstream{{Name: "local", Managed: &Managed{}}}
@@ -129,14 +182,14 @@ func parse(raw []byte, dir string) (*Config, error) {
 			u.MaxDatabases = 256
 		}
 		if m := u.Managed; m != nil {
-			if m.DataDir == "" {
-				m.DataDir = filepath.Join(c.StateDir, "upstreams", u.Name)
+			if u.DataDir == "" {
+				u.DataDir = filepath.Join(c.StateDir, "upstreams", u.Name)
 			}
-			resolve(&m.DataDir)
 			if strings.ContainsAny(m.Binary, `/\`) {
 				resolve(&m.Binary)
 			}
 		}
+		resolve(&u.DataDir)
 	}
 	if c.DefaultUpstream == "" {
 		c.DefaultUpstream = c.Upstreams[0].Name
@@ -175,6 +228,27 @@ func (c *Config) validate() error {
 		fail("log.format: must be text or json")
 	}
 
+	if c.Signup.PerHour <= 0 {
+		fail("signup.per_hour: must be positive")
+	}
+	if c.Clients.SQL != SQLSafe && c.Clients.SQL != SQLSync {
+		fail("clients.sql: must be safe or sync")
+	}
+	labels := map[string]bool{}
+	for _, l := range c.Clients.Labels {
+		if l == "" || len(l) > 32 || labels[l] {
+			fail("clients.labels: %q must be unique and 1 to 32 bytes long", l)
+		}
+		labels[l] = true
+	}
+	var err error
+	if c.Backup.Location, err = time.LoadLocation(c.Backup.Timezone); err != nil {
+		fail("backup.timezone: %w", err)
+	}
+	if c.Backup.KeepDays <= 0 {
+		fail("backup.keep_days: must be positive")
+	}
+
 	names, dirs := map[string]bool{}, map[string]bool{}
 	for i, u := range c.Upstreams {
 		if !upstreamName.MatchString(u.Name) {
@@ -187,6 +261,10 @@ func (c *Config) validate() error {
 		if u.MaxDatabases < 0 {
 			fail("upstreams[%d].max_databases: must be positive", i)
 		}
+		if u.DataDir != "" && dirs[u.DataDir] {
+			fail("upstreams[%d].data_dir: %q is used twice", i, u.DataDir)
+		}
+		dirs[u.DataDir] = true
 		switch {
 		case (u.URL == "") == (u.Managed == nil):
 			fail("upstreams[%d]: set exactly one of url and managed", i)
@@ -194,10 +272,6 @@ func (c *Config) validate() error {
 			if u.Managed.Workers < 0 {
 				fail("upstreams[%d].managed.workers: must not be negative", i)
 			}
-			if dirs[u.Managed.DataDir] {
-				fail("upstreams[%d].managed.data_dir: %q is used twice", i, u.Managed.DataDir)
-			}
-			dirs[u.Managed.DataDir] = true
 		case !isHTTPURL(u.URL):
 			fail("upstreams[%d].url: must be an http(s) URL without credentials, query or fragment", i)
 		}

@@ -13,7 +13,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := c.Upstreams[0]
-	if u.Managed == nil || u.Managed.DataDir != filepath.Join(dir, "data", "upstreams", "local") || c.DefaultUpstream != "local" {
+	if u.Managed == nil || u.DataDir != filepath.Join(dir, "data", "upstreams", "local") || c.DefaultUpstream != "local" {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
 }
@@ -29,8 +29,12 @@ func TestInvalid(t *testing.T) {
 		"not both":                       "admin: {token_env: A, token_file: b}",
 		"exactly one of url and managed": "upstreams: [{name: a}]",
 		"name: \"a\" is used twice":      "upstreams: [{name: a, managed: {}}, {name: a, managed: {}}]",
-		"is used twice":                  "upstreams: [{name: a, managed: {data_dir: x}}, {name: b, managed: {data_dir: x}}]",
+		"is used twice":                  "upstreams: [{name: a, data_dir: x, managed: {}}, {name: b, data_dir: x, managed: {}}]",
 		"no upstream is named":           "default_upstream: z",
+		"clients.sql":                    "clients: {sql: all}",
+		"clients.labels":                 "clients: {labels: [A, A]}",
+		"backup.timezone":                "backup: {timezone: Mars/Base}",
+		"not a time such as":             "backup: {at: '25:00'}",
 		"must match":                     "upstreams: [{name: '../x', managed: {}}]",
 		"upstreams[0].url":               "upstreams: [{name: a, url: 'http://u:p@h'}]",
 	} {

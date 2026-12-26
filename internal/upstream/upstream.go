@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -18,6 +20,7 @@ var ErrUnavailable = errors.New("upstream is not running")
 type Upstream struct {
 	Name         string
 	MaxDatabases int
+	DataDir      string // empty if its files are not on this machine
 
 	base atomic.Pointer[url.URL] // nil while a managed server is down
 	run  func(context.Context)   // nil for an external server
@@ -43,7 +46,7 @@ type Set struct {
 func Start(cfg []config.Upstream, hiddenEnv string, log *slog.Logger) (*Set, error) {
 	s := &Set{all: map[string]*Upstream{}}
 	for _, c := range cfg {
-		u := &Upstream{Name: c.Name, MaxDatabases: c.MaxDatabases}
+		u := &Upstream{Name: c.Name, MaxDatabases: c.MaxDatabases, DataDir: c.DataDir}
 		if c.Managed != nil {
 			m, err := newManaged(c, hiddenEnv, &u.base, log.With("upstream", c.Name))
 			if err != nil {
@@ -80,6 +83,9 @@ func (s *Set) Get(name string) (*Upstream, bool) {
 	u, ok := s.all[name]
 	return u, ok
 }
+
+// All returns every upstream, in no particular order.
+func (s *Set) All() []*Upstream { return slices.Collect(maps.Values(s.all)) }
 
 // Unavailable lists the managed servers that are not running.
 func (s *Set) Unavailable() []string {

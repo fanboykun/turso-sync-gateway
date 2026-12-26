@@ -27,6 +27,10 @@ const (
 	minBackoff   = 500 * time.Millisecond
 	maxBackoff   = 30 * time.Second
 	stableAfter  = time.Minute // a run this long resets the backoff
+
+	// tursodb never closes a database, so one that a restore replaced still
+	// counts towards its limit until it is restarted.
+	spareDatabases = 64
 )
 
 type managed struct {
@@ -38,16 +42,16 @@ type managed struct {
 }
 
 func newManaged(c config.Upstream, hiddenEnv string, base *atomic.Pointer[url.URL], log *slog.Logger) (*managed, error) {
-	binary, err := findBinary(c.Managed.Binary)
+	binary, err := FindBinary(c.Managed.Binary)
 	if err != nil {
 		return nil, fmt.Errorf("upstream %s: %w", c.Name, err)
 	}
-	if err := os.MkdirAll(c.Managed.DataDir, 0o700); err != nil {
+	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("upstream %s: %w", c.Name, err)
 	}
 	m := &managed{
 		binary: binary,
-		args:   []string{"--sync-dir", c.Managed.DataDir, "--sync-max-databases", strconv.Itoa(c.MaxDatabases)},
+		args:   []string{"--sync-dir", c.DataDir, "--sync-max-databases", strconv.Itoa(c.MaxDatabases + spareDatabases)},
 		base:   base,
 		log:    log,
 	}
@@ -62,9 +66,9 @@ func newManaged(c config.Upstream, hiddenEnv string, base *atomic.Pointer[url.UR
 	return m, nil
 }
 
-// findBinary looks for tursodb where configured, else next to the gateway, else
+// FindBinary looks for tursodb where configured, else next to the gateway, else
 // in PATH.
-func findBinary(configured string) (string, error) {
+func FindBinary(configured string) (string, error) {
 	if configured != "" {
 		return exec.LookPath(configured)
 	}
@@ -130,7 +134,8 @@ func (m *managed) runOnce(ctx context.Context) error {
 	output, writer := io.Pipe()
 	cmd.Stdout, cmd.Stderr = writer, writer
 	defer writer.Close()
-	go m.logOutput(output)
+	var running atomic.Bool
+	go m.logOutput(output, &running)
 
 	if err := cmd.Start(); err != nil {
 		return err
@@ -142,6 +147,7 @@ func (m *managed) runOnce(ctx context.Context) error {
 		cmd.Process.Kill()
 		return err
 	}
+	running.Store(true)
 	m.log.Info("tursodb is running", "pid", cmd.Process.Pid, "address", addr)
 	m.base.Store(&url.URL{Scheme: "http", Host: addr})
 	defer m.base.Store(nil)
@@ -153,14 +159,14 @@ func (m *managed) runOnce(ctx context.Context) error {
 	return err
 }
 
-func (m *managed) logOutput(r io.Reader) {
+func (m *managed) logOutput(r io.Reader, running *atomic.Bool) {
 	lines := bufio.NewScanner(r)
 	for lines.Scan() {
-		// tursodb quotes client SQL in its messages, so keep them out of the
-		// normal log except for a panic, which has no other trace.
+		// Once it is running, tursodb's messages can quote client SQL, so keep
+		// them out of the normal log, except for a panic.
 		level := slog.LevelDebug
-		if strings.Contains(lines.Text(), "panicked") {
-			level = slog.LevelError
+		if !running.Load() || strings.Contains(lines.Text(), "panicked") {
+			level = slog.LevelWarn
 		}
 		m.log.Log(context.Background(), level, "tursodb: "+lines.Text())
 	}
@@ -184,7 +190,7 @@ func waitListening(addr string, exited chan error) error {
 	for {
 		select {
 		case err := <-exited:
-			return fmt.Errorf("exited during startup (set log.level to debug to see its output): %w", err)
+			return fmt.Errorf("exited during startup: %w", err)
 		case <-deadline:
 			return errors.New("did not start listening in time")
 		case <-time.After(50 * time.Millisecond):
