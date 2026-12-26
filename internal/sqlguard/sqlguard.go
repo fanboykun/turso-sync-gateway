@@ -84,6 +84,79 @@ func Check(sql string) error {
 	return nil
 }
 
+// CheckSync is a stricter Check: it accepts only the kinds of statement that a
+// sync client sends when it pushes local changes, one at a time. It suits
+// gateways whose clients are end-user devices.
+func CheckSync(sql string) error {
+	tokens, err := tokenize(sql)
+	if err != nil {
+		return err
+	}
+	for len(tokens) > 0 && tokens[len(tokens)-1].kind == semicolon {
+		tokens = tokens[:len(tokens)-1]
+	}
+	for _, t := range tokens {
+		// Values travel as parameters, so neither has a good reason to appear.
+		if t.kind == semicolon || strings.EqualFold(t.text, "load_extension") {
+			return refuse("not a statement of a sync client")
+		}
+	}
+	for _, p := range syncStatements {
+		if p.match(tokens) {
+			return nil
+		}
+	}
+	return refuse("not a statement of a sync client")
+}
+
+// A pattern is a list of words. "name" stands for a table or index name, with
+// or without a schema, and "$" for the end of the statement.
+type pattern []string
+
+var syncStatements = func() (out []pattern) {
+	for _, p := range []string{
+		"BEGIN $", "BEGIN IMMEDIATE $", "BEGIN DEFERRED $", "BEGIN CONCURRENT $", "COMMIT $", "ROLLBACK $",
+		"SELECT PULL_GEN , CHANGE_ID FROM TURSO_SYNC_LAST_CHANGE_ID WHERE",
+		"INSERT INTO name (",
+		"UPDATE name SET",
+		"DELETE FROM name WHERE",
+		"CREATE TABLE name (", "CREATE TABLE IF NOT EXISTS name (",
+		"CREATE INDEX name ON", "CREATE INDEX IF NOT EXISTS name ON",
+		"CREATE UNIQUE INDEX name ON", "CREATE UNIQUE INDEX IF NOT EXISTS name ON",
+		"DROP INDEX name $", "DROP INDEX IF EXISTS name $",
+		"ALTER TABLE name ADD",
+	} {
+		out = append(out, strings.Fields(p))
+	}
+	return out
+}()
+
+func (p pattern) match(tokens []token) bool {
+	i := 0
+	for _, want := range p {
+		switch want {
+		case "$":
+			return i == len(tokens)
+		case "name":
+			if i >= len(tokens) || !tokens[i].isName() {
+				return false
+			}
+			i++
+			if i+1 < len(tokens) && tokens[i] == (token{symbol, "."}) && tokens[i+1].isName() {
+				i += 2
+			}
+		default:
+			if i >= len(tokens) || tokens[i].kind == quoted || !strings.EqualFold(tokens[i].text, want) {
+				return false
+			}
+			i++
+		}
+	}
+	return true
+}
+
+func (t token) isName() bool { return t.kind == word || t.kind == quoted }
+
 func checkStatement(tokens []token) error {
 	if len(tokens) == 0 {
 		return nil

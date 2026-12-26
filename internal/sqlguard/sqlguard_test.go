@@ -2,6 +2,7 @@ package sqlguard
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -61,10 +62,39 @@ func TestRefused(t *testing.T) {
 	}
 }
 
+func TestCheckSync(t *testing.T) {
+	for _, sql := range []string{
+		"BEGIN IMMEDIATE", "COMMIT", "ROLLBACK;",
+		"SELECT pull_gen, change_id FROM turso_sync_last_change_id WHERE client_id = ?",
+		"CREATE TABLE IF NOT EXISTS turso_sync_last_change_id (client_id TEXT PRIMARY KEY, pull_gen INTEGER, change_id INTEGER)",
+		"INSERT INTO turso_sync_last_change_id(client_id, pull_gen, change_id) VALUES (?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET pull_gen=excluded.pull_gen",
+		`INSERT INTO "main"."or;ders" ("id") VALUES (?)`, "UPDATE `t` SET a = ? WHERE id = ?", "DELETE FROM t WHERE id = ?",
+		"-- note\nALTER TABLE t ADD COLUMN x TEXT", "CREATE UNIQUE INDEX IF NOT EXISTS i ON t(a)", "DROP INDEX IF EXISTS i",
+	} {
+		if err := CheckSync(sql); err != nil {
+			t.Errorf("CheckSync(%q) = %v, want allowed", sql, err)
+		}
+	}
+	for _, sql := range []string{
+		"", "SELECT 1", "SELECT pull_gen, change_id FROM t", "DELETE FROM t", "DROP TABLE t", "DROP INDEX i; COMMIT",
+		"CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END", "CREATE VIEW v AS SELECT 1", "CREATE TEMP TABLE t(x)",
+		"CREATE TABLE t AS SELECT 1", "ALTER TABLE t DROP COLUMN x", "ALTER TABLE t RENAME TO u", "PRAGMA user_version = 1",
+		"VACUUM INTO '/x'", "COMMIT; VACUUM INTO '/x'", "INSERT INTO t (a) VALUES (load_extension('x'))", `"BEGIN" IMMEDIATE`,
+		"WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a", "BEGIN IMMEDIATE x",
+	} {
+		if err := CheckSync(sql); err == nil {
+			t.Errorf("CheckSync(%q) allowed", sql)
+		}
+	}
+}
+
 func FuzzCheck(f *testing.F) {
 	f.Add("SELECT 1; VACUUM")
 	f.Add("$a(';'")
 	f.Fuzz(func(t *testing.T, sql string) {
+		if strings.TrimSpace(sql) != "" && CheckSync(sql) == nil && Check(sql) != nil {
+			t.Fatalf("%q passes the stricter check only", sql)
+		}
 		if Check(sql) != nil {
 			return
 		}
