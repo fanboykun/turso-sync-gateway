@@ -233,7 +233,7 @@ func (s service) systemd() (string, error) {
 	for _, dir := range s.writable {
 		inside := false
 		for _, other := range s.writable {
-			inside = inside || strings.HasPrefix(dir, other+string(filepath.Separator))
+			inside = inside || strings.HasPrefix(dir, other+"/")
 		}
 		if q, err := quote(dir); err != nil {
 			return "", err
