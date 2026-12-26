@@ -82,3 +82,7 @@ device or your backend does this over HTTP: see the
 | Understand the design | [Context](CONTEXT.md), [architecture](docs/architecture.md), [decisions](docs/decisions/), [tursodb behaviour](docs/tursodb-behaviour.md) |
 | Contribute or release | [Contributing](CONTRIBUTING.md), [releasing](docs/releasing.md) |
 | Report a vulnerability | [Security](SECURITY.md) |
+
+## License
+
+[MIT](LICENSE). tursodb is a separate program with its own license.
