@@ -28,6 +28,9 @@ Read [CONTEXT.md](CONTEXT.md) for the goals and vocabulary, then the
 - Record a choice that is hard to reverse in `docs/decisions/`, in the style of
   the ones there.
 
+CI does not run for changes to docs and examples only. To skip it for another commit
+that cannot break the build, put `[skip ci]` in the commit message.
+
 By contributing, you agree that your work is published under the
 [MIT License](LICENSE).
 

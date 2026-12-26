@@ -3,7 +3,8 @@
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor
 version may change the config, API or state.
 
-1. Make sure CI passes on `main`.
+1. Make sure CI passes on `main`. The commit you tag must not have `[skip ci]` in
+   its message: GitHub would skip the release too.
 2. Tag and push:
 
    ```sh

@@ -1,9 +1,20 @@
 name: CI
 
+# Skipped when a push or pull request changes only files that no job uses. To
+# skip it for another commit, put [skip ci] in its message. The release workflow
+# calls this one, and then it always runs.
 on:
   push:
     branches: [main]
+    paths-ignore: &no-ci
+      - "**.md"
+      - "docs/**"
+      - "examples/**"
+      - LICENSE
+      - .gitignore
   pull_request:
+    paths-ignore: *no-ci
+  workflow_dispatch:
   workflow_call:
 
 permissions:
