@@ -1,0 +1,7 @@
+{
+  "name": "notes-example",
+  "private": true,
+  "type": "module",
+  "scripts": { "demo": "node demo.mjs", "demo:direct": "node demo-direct.mjs" },
+  "dependencies": { "@tursodatabase/sync": "^0.8.4" }
+}
